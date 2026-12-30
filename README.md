@@ -129,6 +129,8 @@ The project has been refactored into a modular `src/` architecture:
 │   ├── requirements.in
 │   ├── requirements.txt
 │   ├── sorted_versions.txt
+│   ├── .devcontainer/
+│   │   └── devcontainer.json
 │   ├── .github/
 │   │   ├── dependabot.yml
 │   │   ├── workflows/
