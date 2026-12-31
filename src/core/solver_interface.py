@@ -17,7 +17,6 @@ from src.core.models import (
     Participant,
     SolverConfig,
 )
-from src.core.solver import apply_solver_tuning
 
 try:
     from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
@@ -106,34 +105,13 @@ def run_optimization(
     if status_box:  # pragma: no cover
         status_box.info("Solver Status: ⏳ Initializing...")
 
-    start_time = time.time()
-    builder = solver.ConstraintBuilder(participants, cfg)
-    builder.build_variables()
-
-    groupers, separators = solver.TagProcessor.process_participants(
-        participants,
-        cfg.conflict_priority,
-    )
-    builder.add_separator_penalties(separators)
-
-    strategy = solver.AdvancedScoring()
-    builder.add_scoring_objectives(strategy)
-    builder.add_cohesion_penalties(groupers)
-    builder.add_participant_symmetry_breaking()
-    builder.add_solution_hints()
-    builder.add_branching_strategy()
-
-    model = builder.get_model()
-
-    solver_inst = cp_model.CpSolver()
-    apply_solver_tuning(solver_inst, cfg)
-
     cb = StreamlitSolverCallback(status_box, len(participants))
-    status = solver_inst.Solve(model, cb)
+    builder, solver_inst, status, elapsed = solver.execute_lexicographic_solve(
+        participants, cfg, callback=cb
+    )
 
     if cb.ctx:
         add_script_run_ctx(threading.current_thread(), cb.ctx)
-    elapsed = time.time() - start_time
 
     status_name = solver_inst.StatusName(status)
     error_msg = _get_solver_error_msg(status, status_name)

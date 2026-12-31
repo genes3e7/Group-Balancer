@@ -150,14 +150,15 @@ This workflow **MUST** be executed in its entirety **BEFORE** any `git commit` o
 - **Formula:** Uses exact cross-multiplication: `(GroupSum * TotalPeople) - (TotalSum * GroupCapacity)` to eliminate rounding and division errors entirely.
 - **Precision Mandate:** Use **Dynamic Precision Scaling** to automatically calculate the highest possible resolution (up to `config.MAX_PRECISION_RESOLUTION`) that stays within 64-bit safety bounds for the given participant count.
 
-### 10. Priority Tiering (Lexicographic Bit-Slicing)
+### 10. Priority Tiering (True Sequential Lexicographic Optimization)
 
-- **Mandate:** Logical constraints MUST always be met before score balancing occurs.
-- **Dynamic Hierarchy:** The UI 'Priority' toggle dynamically swaps the primary and secondary bit-slices:
-  - **HI Priority Tier ($10^{12}$):** Assigned to user's choice (Separators or Groupers).
-  - **LO Priority Tier ($10^9$):** Secondary constraint layer.
-  - **Tier 3: Max-Min Fairness ($10^7$):** Tertiary priority (Minimize worst outlier).
-  - **Tier 4: Balance (L2 Squared Error, $10^0$):** Quaternary priority (Overall balance).
+- **Mandate:** Logical constraints (Separators and Groupers) MUST always be solved and locked before score balancing occurs.
+- **Why Not Single-Pass Big-M Multipliers:** Because L2 squared balance (`sum(diff^2)`) reaches $10^{10}$–$10^{15}$ and Max-Min Fairness (`max_dev * 10^7`) reaches $10^{11}$–$10^{13}$ even on small real datasets ($N \ge 17$), single-pass big-M multipliers ($10^{12}$ / $10^9$) routinely suffered priority inversion while larger multipliers overflow CP-SAT's 64-bit domain ($2^{62}-1$).
+- **Sequential Lexicographic Hierarchy (`execute_lexicographic_solve`):**
+  - **Phase 1 (HI Logical Tier):** Solves the user's primary choice (Separators or Groupers) on the lightweight tag model and locks `hi_expr <= best_hi` using exact integer values from `phase_solver.Value()`.
+  - **Phase 2 (LO Logical Tier):** Solves the secondary logical constraint subject to Phase 1's lock and locks `lo_expr <= best_lo`.
+  - **Phase 3 (Score Balancing):** Optimizes Tier 3 Max-Min Fairness ($10^7$) + Tier 4 L2 Balance ($10^0$) + Tie-Breaker ($10^0$) subject to both logical locks.
+- **Quadratic Separator Dispersion:** Separators minimize `sum(count_g^2)` (equivalent to minimizing colliding same-tag pairs), preventing uneven clumping and unnecessarily empty groups under unequal capacities (e.g., 5 tags across 5 groups `[4,4,3,3,3]` always produces `[1,1,1,1,1]`, and across 4 groups `[5,4,4,4]` always produces `[2,1,1,1]`).
 - **Stable Identity:** Anchored to `original_index` to ensure that sorting in the UI never shifts the preferred mathematical optimal.
 
 ### 11. Search & Branching Strategy
@@ -189,11 +190,11 @@ This workflow **MUST** be executed in its entirety **BEFORE** any `git commit` o
 
 The solver's mathematical foundation is extremely fragile. To maintain the "accurate optimal state," the following requirements MUST be strictly observed:
 
-- **Lexicographic Bit-Slicing Hierarchy**: Objectives must be scaled by specific multipliers to ensure absolute priority. The tiers are:
-  - **Tier 1 (Logical Constraints HI)**: $10^{12}$
-  - **Tier 2 (Logical Constraints LO)**: $10^9$
-  - **Tier 3 (Max-Min Fairness)**: $10^7$
-  - **Tier 4 (L2 Balance)**: $10^0$
+- **Lexicographic Hierarchy**: Logical constraints are enforced structurally via sequential CP-SAT phases before score balancing; within the score-balancing phase, objectives are scaled as:
+  - **Phase 1 (Logical Constraints HI)**: Solved first and locked (`<= best_hi`).
+  - **Phase 2 (Logical Constraints LO)**: Solved second and locked (`<= best_lo`).
+  - **Phase 3 — Tier 3 (Max-Min Fairness)**: $10^7$
+  - **Phase 3 — Tier 4 (L2 Balance)**: $10^0$
 - **Lexicographic Tie-Breaker**: A stable tie-breaker ($g \times \text{index}$) must be added to the final objective with a weight of $1$. This ensures determinism across different runs and OS environments.
 - **Subordination Guard**: Lower tiers MUST stay smaller than the multiplier of the tier above them.
   - *Failure Case*: On datasets with $N=1000$, the L2 balance sum can reach $10^{13}$, which overpowers the Fairness tier ($10^7$). This is a known limitation of the 64-bit domain.

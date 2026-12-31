@@ -10,8 +10,9 @@ A high-performance team optimization engine built with Streamlit and Google OR-T
 
 - **Multi-Dimensional Balancing:** Simultaneously balance groups across an unlimited number of scoring categories (e.g., Skill, Experience, Seniority).
 - **Proportional Categorical Distribution:**
-  - **Groupers:** Encourage participants with matching tags to be grouped together via weighted preferences (soft constraints).
-  - **Separators:** Spread participants with matching tags across as many different groups as possible (proportional pigeonhole distribution). Hard constraints ensure they are split where mathematically possible.
+  - **Groupers:** Encourage participants with matching tags to be grouped together via weighted preferences.
+  - **Separators:** Spread participants with matching tags as evenly as possible across all groups by minimizing colliding same-tag pairs.
+  - **Strict Lexicographic Priority:** Sequential multi-phase optimization guarantees that Separators and Groupers (in your chosen priority order) are locked at their optimal values before score balancing runs.
 - **Custom Group Capacities:** Define exact group sizes or use strictly balanced defaults.
 - **Deterministic Quality Metrics:** Ensures consistent balancing quality (identical standard deviations) across runs via stable warm-starts and seed-based search. (Bit-for-bit assignment identity is guaranteed when `interleave_search=True` is enabled).
 - **Security Hardened:**
@@ -66,20 +67,14 @@ This gate enforces:
 │       └── ci.yml
 ├── .gitignore
 ├── .pymarkdown
-├── CHANGELOG.md
-├── GEMINI.md
-├── LICENSE
-├── README.md
 ├── app.py
 ├── build.py
-├── group_balancer.egg-info/
-│   ├── PKG-INFO
-│   ├── SOURCES.txt
-│   ├── dependency_links.txt
-│   ├── requires.txt
-│   └── top_level.txt
+├── CHANGELOG.md
+├── GEMINI.md
 ├── group_balancer.py
+├── LICENSE
 ├── pyproject.toml
+├── README.md
 ├── src/
 │   ├── __init__.py
 │   ├── core/

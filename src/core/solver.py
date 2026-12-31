@@ -22,14 +22,26 @@ from src.core.models import (
 from src.core.tag_utils import canonicalize_tags
 
 
-def apply_solver_tuning(solver_inst: cp_model.CpSolver, cfg: SolverConfig) -> None:
+def apply_solver_tuning(
+    solver_inst: cp_model.CpSolver,
+    cfg: SolverConfig,
+    *,
+    timeout_override: float | None = None,
+) -> None:
     """Applies optimal CP-SAT parameters for group partitioning math.
 
     Args:
         solver_inst (cp_model.CpSolver): The OR-Tools solver instance to configure.
         cfg (SolverConfig): The solver configuration containing timeout and threads.
+        timeout_override (float | None): Optional wall-clock limit overriding
+            ``cfg.timeout_seconds`` for sub-phase solves.
     """
-    solver_inst.parameters.max_time_in_seconds = float(cfg.timeout_seconds)
+    max_time = (
+        float(timeout_override)
+        if timeout_override is not None
+        else float(cfg.timeout_seconds)
+    )
+    solver_inst.parameters.max_time_in_seconds = max_time
     solver_inst.parameters.num_search_workers = max(1, cfg.num_workers)
     # Race Mode vs Interleave: Interleaving guarantees bit-for-bit identity
     # but is slower.
@@ -226,19 +238,17 @@ class ConstraintBuilder:
         self.num_groups = cfg.num_groups
         self.model = cp_model.CpModel()
         self.x = {}  # (p_idx, g_idx) -> BoolVar
+        self.separator_terms: list[cp_model.IntVar] = []
+        self.grouper_terms: list[cp_model.IntVar] = []
         self.objectives = []
         self.objective_bounds = []
 
-        match cfg.conflict_priority:
-            case ConflictPriority.SEPARATORS:
-                self.sep_multiplier = config.TIER_HI_MULTIPLIER
-                self.group_multiplier = config.TIER_LO_MULTIPLIER
-            case ConflictPriority.GROUPERS:
-                self.sep_multiplier = config.TIER_LO_MULTIPLIER
-                self.group_multiplier = config.TIER_HI_MULTIPLIER
-            case _:
-                msg = f"Unknown conflict priority: {cfg.conflict_priority}"
-                raise ValueError(msg)
+        if cfg.conflict_priority not in (
+            ConflictPriority.SEPARATORS,
+            ConflictPriority.GROUPERS,
+        ):
+            msg = f"Unknown conflict priority: {cfg.conflict_priority}"
+            raise ValueError(msg)
 
     def build_variables(self) -> None:
         """Initializes assignment variables and basic partitioning constraints."""
@@ -254,34 +264,38 @@ class ConstraintBuilder:
             )
 
     def add_separator_penalties(self, separators: dict[str, set[int]]) -> None:
-        """Adds bit-sliced penalties for separator violations.
+        """Builds quadratic dispersion terms to spread separator tags evenly.
+
+        Minimizing ``sum(count_g^2)`` across groups is mathematically equivalent
+        to minimizing colliding same-tag pairs, guaranteeing maximum dispersion
+        across all groups without leaving groups unnecessarily empty.
 
         Args:
             separators (dict[str, set[int]]): Mapping of separator tags to
                 participant indices.
         """
-        total_p = self.num_people
-        penalty_base = self.sep_multiplier
+        if self.cfg.separator_weight <= 0:
+            return
 
         for tag in sorted(separators.keys()):
             s_set = separators[tag]
-            if not s_set:
+            if len(s_set) <= 1:
                 continue
 
             n_tag = len(s_set)
             sorted_s_set = sorted(s_set)
 
             for g in range(self.num_groups):
-                cap_g = self.cfg.group_capacities[g]
-                limit = math.ceil((n_tag * cap_g) / total_p)
+                max_c = min(n_tag, self.cfg.group_capacities[g])
+                if max_c <= 0:
+                    continue
 
-                count = sum(self.x[(i, g)] for i in sorted_s_set)
-                overflow = self.model.NewIntVar(0, n_tag, f"overflow_{tag}_{g}")
-                self.model.Add(overflow >= count - limit)
+                count = self.model.NewIntVar(0, max_c, f"sep_cnt_{tag}_{g}")
+                self.model.Add(count == sum(self.x[(i, g)] for i in sorted_s_set))
 
-                penalty = int(penalty_base * self.cfg.separator_weight)
-                self.objectives.append(overflow * penalty)
-                self.objective_bounds.append(n_tag * penalty)
+                sq = self.model.NewIntVar(0, max_c * max_c, f"sep_sq_{tag}_{g}")
+                self.model.AddMultiplicationEquality(sq, [count, count])
+                self.separator_terms.append(sq)
 
     def add_scoring_objectives(self, strategy: ScoringStrategy) -> None:
         """Builds objectives using Max-Min Fairness and L2 Balance.
@@ -375,13 +389,14 @@ class ConstraintBuilder:
             )
 
     def add_cohesion_penalties(self, groupers: dict[str, set[int]]) -> None:
-        """Adds bit-sliced penalties for splitting grouper tags.
+        """Builds cohesion terms to minimize group splits for grouper tags.
 
         Args:
             groupers (dict[str, set[int]]): Mapping of grouper tags to
                 participant indices.
         """
-        penalty_base = self.group_multiplier
+        if self.cfg.grouper_weight <= 0:
+            return
 
         for tag in sorted(groupers.keys()):
             g_set = groupers[tag]
@@ -389,14 +404,29 @@ class ConstraintBuilder:
                 continue
 
             sorted_g_set = sorted(g_set)
-            # SOFT PENALTIES (Standard Behavior)
             for g in range(self.num_groups):
                 used = self.model.NewBoolVar(f"used_{tag}_{g}")
                 self.model.AddMaxEquality(used, [self.x[(i, g)] for i in sorted_g_set])
+                self.grouper_terms.append(used)
 
-                penalty = int(penalty_base * self.cfg.grouper_weight)
-                self.objectives.append(used * penalty)
-                self.objective_bounds.append(penalty)
+    def get_logical_tiers(self) -> list[tuple[str, list[cp_model.IntVar]]]:
+        """Returns active logical constraint tiers in strict priority order.
+
+        Returns:
+            list[tuple[str, list[cp_model.IntVar]]]: Ordered ``(name, terms)``
+                pairs for sequential lexicographic optimization.
+        """
+        if self.cfg.conflict_priority == ConflictPriority.SEPARATORS:
+            ordered = [
+                ("separators", self.separator_terms),
+                ("groupers", self.grouper_terms),
+            ]
+        else:
+            ordered = [
+                ("groupers", self.grouper_terms),
+                ("separators", self.separator_terms),
+            ]
+        return [(name, terms) for name, terms in ordered if terms]
 
     def add_participant_symmetry_breaking(self) -> None:
         """Enforces ordering for identical participants."""
@@ -596,7 +626,7 @@ class ConstraintBuilder:
         # NOTE: We intentionally use plain addition rather than scaling main_objective
         # by (max_tb + 1) for strict lexicographic subordination, because that
         # multiplication overflows CP-SAT's 64-bit limit on real-world inputs
-        # (TIER_HI_MULTIPLIER * max_tb >> 2^62). The 100x scale gap between
+        # (PRECISION_TARGET_SUM * max_tb >> 2^62). The 100x scale gap between
         # TIER_FAIRNESS_MULTIPLIER (10^7) and max tie-breaker (~10^5) provides
         # sufficient practical subordination. Determinism is enforced via
         # interleave_search=True in SolverConfig.
@@ -661,6 +691,99 @@ def _clean_score_cell(value: object) -> float:
     return val
 
 
+def execute_lexicographic_solve(
+    participants: list[Participant],
+    cfg: SolverConfig,
+    *,
+    callback: cp_model.CpSolverSolutionCallback | None = None,
+) -> tuple[ConstraintBuilder, cp_model.CpSolver, int, float]:
+    """Executes true sequential lexicographic optimization.
+
+    Solves logical constraint tiers (Separators and Groupers, in user-configured
+    priority order) first and locks their optimal values as hard bounds before
+    optimizing score balancing (Fairness + L2 Balance). This mathematically
+    guarantees that Separators and Groupers always take precedence over score
+    balancing regardless of dataset size or score magnitude.
+
+    Args:
+        participants (list[Participant]): Strongly-typed participant models.
+        cfg (SolverConfig): Optimization settings and weights.
+        callback (cp_model.CpSolverSolutionCallback | None): Optional solution
+            callback invoked during the final score-balancing solve.
+
+    Returns:
+        tuple[ConstraintBuilder, cp_model.CpSolver, int, float]: Built model
+            container, final solver instance, CP-SAT status code, and total
+            elapsed wall-clock seconds.
+    """
+    start_time = time.time()
+    builder = ConstraintBuilder(participants, cfg)
+    builder.build_variables()
+
+    groupers, separators = TagProcessor.process_participants(
+        participants, cfg.conflict_priority
+    )
+    builder.add_separator_penalties(separators)
+    builder.add_cohesion_penalties(groupers)
+    builder.add_participant_symmetry_breaking()
+
+    all_logical_optimal = True
+    for tier_name, terms in builder.get_logical_tiers():
+        remaining = float(cfg.timeout_seconds) - (time.time() - start_time)
+        phase_timeout = max(
+            0.1,
+            min(
+                config.LOGICAL_PHASE_MAX_TIMEOUT,
+                remaining * config.LOGICAL_PHASE_BUDGET_FRACTION,
+            ),
+        )
+        tier_expr = sum(terms)
+        builder.model.Minimize(tier_expr)
+
+        phase_solver = cp_model.CpSolver()
+        apply_solver_tuning(phase_solver, cfg, timeout_override=phase_timeout)
+        phase_status = phase_solver.Solve(builder.model)
+
+        if phase_status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            elapsed = time.time() - start_time
+            return builder, phase_solver, phase_status, elapsed
+
+        if phase_status != cp_model.OPTIMAL:
+            all_logical_optimal = False
+
+        # Compute exact 64-bit integer bound directly from variable values
+        best_tier_val = sum(phase_solver.Value(t) for t in terms)
+        builder.model.Add(tier_expr <= best_tier_val)
+        logger.info(
+            "Lexicographic tier '%s' locked at %d (%s).",
+            tier_name,
+            best_tier_val,
+            phase_solver.StatusName(phase_status),
+        )
+
+    strategy = AdvancedScoring()
+    builder.add_scoring_objectives(strategy)
+    builder.add_solution_hints()
+    builder.add_branching_strategy()
+
+    model = builder.get_model()
+
+    remaining = max(0.1, float(cfg.timeout_seconds) - (time.time() - start_time))
+    solver_inst = cp_model.CpSolver()
+    apply_solver_tuning(solver_inst, cfg, timeout_override=remaining)
+
+    status = (
+        solver_inst.Solve(model, callback)
+        if callback is not None
+        else solver_inst.Solve(model)
+    )
+    if status == cp_model.OPTIMAL and not all_logical_optimal:
+        status = cp_model.FEASIBLE
+
+    elapsed = time.time() - start_time
+    return builder, solver_inst, status, elapsed
+
+
 def solve_with_ortools(
     participants_raw: list[dict], cfg: SolverConfig
 ) -> tuple[list[dict], int, float]:
@@ -701,29 +824,9 @@ def solve_with_ortools(
             )
         )
 
-    start_time = time.time()
-    builder = ConstraintBuilder(participants, cfg)
-    builder.build_variables()
-
-    groupers, separators = TagProcessor.process_participants(
-        participants, cfg.conflict_priority
+    builder, solver_inst, status, elapsed = execute_lexicographic_solve(
+        participants, cfg, callback=SolutionPrinter(time.time())
     )
-    builder.add_separator_penalties(separators)
-
-    strategy = AdvancedScoring()
-    builder.add_scoring_objectives(strategy)
-    builder.add_cohesion_penalties(groupers)
-    builder.add_participant_symmetry_breaking()
-    builder.add_solution_hints()
-    builder.add_branching_strategy()
-
-    model = builder.get_model()
-
-    solver_inst = cp_model.CpSolver()
-    apply_solver_tuning(solver_inst, cfg)
-
-    status = solver_inst.Solve(model, SolutionPrinter(start_time))
-    elapsed = time.time() - start_time
 
     results = []
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):

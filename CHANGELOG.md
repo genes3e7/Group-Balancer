@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Solver Priority & Separator Dispersion Fix:** Replaced single-pass big-M logical tier multipliers (`TIER_HI_MULTIPLIER` / `TIER_LO_MULTIPLIER`) with true sequential lexicographic solving (`execute_lexicographic_solve`) and quadratic separator dispersion (`sum(count_g^2)`). This mathematically guarantees Separators and Groupers always take strict precedence over score balancing regardless of dataset size or score scale, and prevents uneven separator clumping or empty groups under unequal group capacities.
 - **Solver Logic Fix:** Resolved `KeyError` in branching strategy by decoupling decision variables from non-contiguous participant indices.
 - **Solver Optimization:** Fixed `OptimizationService.run` to correctly apply weight reduction, ensuring peak solver performance as intended by the architectural design.
 - **UI Resilience:** Added defensive coercion and clamping to group capacity inputs to prevent application crashes from stale session state.

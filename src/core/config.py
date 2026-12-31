@@ -27,12 +27,16 @@ RESOLUTION_BASE = 10**3
 SOLVER_TIMEOUT = 600
 SOLVER_NUM_WORKERS = os.cpu_count() or 4
 
-# Solver Scaling Tiers (Lexicographic Bit-Slicing)
-# Order ensures absolute priority. UI Priority toggle swaps HI and LO multipliers.
-TIER_HI_MULTIPLIER = 10**12  # Primary Priority (User Choice)
-TIER_LO_MULTIPLIER = 10**9  # Secondary Priority
+# Solver Scaling Tiers
+# Logical constraints (Separators & Groupers) are enforced via true sequential
+# lexicographic phases before score balancing, so they strictly take precedence
+# over Fairness and Balance regardless of dataset size or score scale.
 TIER_FAIRNESS_MULTIPLIER = 10**7  # Max-Min Fairness (Minimize worst outlier)
 TIER_BALANCE_MULTIPLIER = 10**0  # Overall L2 Balance (Sum of Squares)
+
+# Maximum wall-clock budget per logical constraint phase (HI / LO)
+LOGICAL_PHASE_MAX_TIMEOUT = 10.0
+LOGICAL_PHASE_BUDGET_FRACTION = 0.25
 
 # =============================================================================
 # 3. Mathematical Domain Constants (CRITICAL)
@@ -83,11 +87,11 @@ MAX_PARTICIPANTS = 10**3
 MAX_GROUPS = 10**2
 MAX_FILE_SIZE_MB = 10
 
-# Safety Invariant: (TIER_HI_MULTIPLIER * MAX_PARTICIPANTS) must be < MAX_INT_LIMIT
+# Safety Invariant: PRECISION_TARGET_SUM must stay strictly below MAX_INT_LIMIT
 # to prevent numerical overflow in CP-SAT's 64-bit domain.
-if (TIER_HI_MULTIPLIER * MAX_PARTICIPANTS) >= MAX_INT_LIMIT:  # pragma: no cover
+if PRECISION_TARGET_SUM >= MAX_INT_LIMIT:  # pragma: no cover
     msg = (
         f"Scaling constants risk 64-bit overflow: "
-        f"{TIER_HI_MULTIPLIER} * {MAX_PARTICIPANTS} must be < {MAX_INT_LIMIT}"
+        f"{PRECISION_TARGET_SUM} must be < {MAX_INT_LIMIT}"
     )
     raise ValueError(msg)
